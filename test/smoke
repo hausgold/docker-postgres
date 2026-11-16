@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+PROGNAME="$(basename "${0}")"
+
+# Print the usage of the script.
+function help()
+{
+  cat <<EOF
+Usage: ${PROGNAME} IMAGE [NAME]
+
+Run the smoke test on a built Docker image. The image is started with
+its default configuration, next to a second container of the same image
+which acts as the client. The client looks the server up via mDNS and
+connects to it with the default credentials. NAME prefixes the
+containers and names the network of the test run, it defaults to
+postgres-test.
+
+Eg. ${0} hausgold/postgres:latest
+EOF
+}
+
+if [ -z "${1:-}" -o "${1:-}" = '-h' -o "${1:-}" = '--help' ]; then
+  help
+  exit 0
+fi
+
+# Print an error message and the usage to stderr, then exit.
+#
+# $1 - the error message
+function panic()
+{
+  >&2 echo "${PROGNAME}: ${1}"
+  >&2 echo -e '\n---\n'
+  >&2 help
+  exit 1
+}
+
+command -v docker >/dev/null || panic 'docker: command not found'
+
+# The Docker image to test
+IMAGE="${1}"
+# The name prefix of the containers, and the name of the network
+NAME="${2:-postgres-test}"
+# The container which runs the default configuration
+SERVER="${NAME}-server"
+# The container which looks up and connects to the server
+CLIENT="${NAME}-client"
+# We use a dedicated network, so that containers of other projects cannot
+# claim the mDNS hostname of the server on the default bridge
+NETWORK="${NAME}"
+# The defaults of the image, as documented on the readme
+MDNS_HOSTNAME='postgres.local'
+POSTGRES_USER='postgres'
+POSTGRES_PASSWORD='postgres'
+# The database which is created for the PostGIS extension
+DATABASE='smoke'
+# The seconds we wait for the server startup, and for the mDNS lookup
+TIMEOUT=60
+
+# Remove the containers and the network of the test run.
+function cleanup()
+{
+  docker rm --force --volumes "${SERVER}" "${CLIENT}" >/dev/null 2>&1 || true
+  docker network rm "${NETWORK}" >/dev/null 2>&1 || true
+}
+
+# Print the failed check together with the latest server logs to stderr,
+# then exit.
+#
+# $1 - the description of the failed check
+function fail()
+{
+  >&2 echo "${PROGNAME}: ${1}"
+  >&2 echo -e '\n---\n'
+  >&2 docker logs --tail 50 "${SERVER}" || true
+  exit 1
+}
+
+# Retry a command every second until it succeeds, or the timeout is
+# reached.
+#
+# $1 - the timeout in seconds
+# $@ - the command to run
+function wait-for()
+{
+  local deadline=$((SECONDS + ${1}))
+  shift
+
+  until "${@}" >/dev/null 2>&1; do
+    [ "${SECONDS}" -lt "${deadline}" ] || return 1
+    sleep 1
+  done
+}
+
+# Check whether the server accepts connections. We ask via TCP, because
+# the bootstrapping server of the first start listens on the local socket
+# only and would report ready too early.
+function server-ready()
+{
+  docker exec "${SERVER}" pg_isready -h 127.0.0.1
+}
+
+# Check whether the client resolves the mDNS hostname to the address of
+# the server. We ask avahi directly, so no other name service can answer.
+function mdns-resolves()
+{
+  local address
+  address="$(
+    docker exec "${CLIENT}" avahi-resolve-host-name -4 "${MDNS_HOSTNAME}" \
+      | cut -f2
+  )"
+  [ "${address}" = "${SERVER_ADDRESS}" ]
+}
+
+# Run a SQL statement on the server via its local socket and print the
+# bare result.
+#
+# $1 - the database name
+# $2 - the SQL statement
+function server-sql()
+{
+  docker exec "${SERVER}" \
+    psql -At -U "${POSTGRES_USER}" -d "${1}" -c "${2}"
+}
+
+# Run a SQL statement on the test database from the client and print the
+# bare result. The server is addressed by its mDNS hostname, so the
+# connection goes over the network and needs to authenticate.
+#
+# $1 - the password
+# $2 - the SQL statement
+function client-sql()
+{
+  docker exec -e PGPASSWORD="${1}" -e PGCONNECT_TIMEOUT=10 "${CLIENT}" \
+    psql -At -h "${MDNS_HOSTNAME}" -U "${POSTGRES_USER}" \
+    -d "${DATABASE}" -c "${2}"
+}
+
+# Drop the leftovers of an aborted run, and clean up after this one
+cleanup
+trap cleanup EXIT
+
+echo "Start ${IMAGE} with the default configuration"
+docker network create "${NETWORK}" >/dev/null
+docker run --detach --name "${SERVER}" --network "${NETWORK}" \
+  "${IMAGE}" >/dev/null
+wait-for "${TIMEOUT}" server-ready \
+  || fail 'The server did not accept connections'
+
+echo "Look up ${MDNS_HOSTNAME} via mDNS"
+# The client needs its own mDNS hostname, otherwise both containers
+# would claim the default one
+docker run --detach --name "${CLIENT}" --network "${NETWORK}" \
+  --env MDNS_HOSTNAME="${CLIENT}.local" "${IMAGE}" >/dev/null
+SERVER_ADDRESS="$(docker inspect "${SERVER}" \
+  --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')"
+wait-for "${TIMEOUT}" mdns-resolves \
+  || fail "${MDNS_HOSTNAME} did not resolve to ${SERVER_ADDRESS}"
+
+echo 'Create a database with the PostGIS extension'
+server-sql "${POSTGRES_USER}" "CREATE DATABASE ${DATABASE}" >/dev/null \
+  || fail 'The database could not be created'
+server-sql "${DATABASE}" 'CREATE EXTENSION postgis' >/dev/null \
+  || fail 'The PostGIS extension could not be created'
+
+echo "Connect to ${MDNS_HOSTNAME} with the default credentials"
+POINT="$(
+  client-sql "${POSTGRES_PASSWORD}" 'SELECT ST_AsText(ST_MakePoint(1, 2))'
+)" || fail 'The client could not connect to the server'
+[ "${POINT}" = 'POINT(1 2)' ] \
+  || fail "PostGIS returned an unexpected geometry: ${POINT}"
+
+# Without this the connection above proves nothing about the password
+if client-sql 'wrong' 'SELECT 1' >/dev/null 2>&1; then
+  fail 'The server accepted a wrong password'
+fi
+
+echo 'All checks passed'

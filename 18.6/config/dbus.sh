@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # dbus-daemon tries to reads passwd/group data, and on an non-systemd system,
 # where systemd is configured for NSS it causes a 90 second hang. So we drop
