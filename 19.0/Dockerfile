@@ -1,4 +1,4 @@
-FROM postgres:18.6
+FROM postgres:19.0
 LABEL org.opencontainers.image.authors="containers@hausgold.de"
 
 # You can change this environment variable on run's with -e
@@ -19,8 +19,8 @@ RUN apt-get update -yqqq && \
   apt-cache policy postgresql-18-postgis-3 && \
   apt-get install -y \
     dbus avahi-daemon avahi-utils libnss-mdns supervisor \
-    postgresql-18-postgis-3=3.7.0+dfsg-1.pgdg13+1 \
-    postgresql-18-postgis-3-scripts=3.7.0+dfsg-1.pgdg13+1
+    postgresql-19-postgis-3=3.7.0+dfsg-2.pgdg13+1 \
+    postgresql-19-postgis-3-scripts=3.7.0+dfsg-2.pgdg13+1
 
 # Copy custom scripts
 COPY config/*.sh /usr/local/bin/
